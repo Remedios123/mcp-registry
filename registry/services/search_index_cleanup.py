@@ -29,7 +29,7 @@ async def remove_from_search_index_with_retry(
     Args:
         search_repo: Search repository instance.
         path: Entity path in the search index.
-        entity_type: Metric label (e.g. ``mcp_server``, ``skill``).
+        entity_type: Metric label. An MCP server delete also removes its tool embeddings.
         max_attempts: Number of removal attempts before giving up.
         retry_delay_seconds: Base delay between attempts (linear backoff).
 
@@ -39,7 +39,10 @@ async def remove_from_search_index_with_retry(
     """
     for attempt in range(1, max_attempts + 1):
         try:
-            result = await search_repo.remove_entity(path)
+            if entity_type == "mcp_server":
+                result = await search_repo.remove_entity(path, include_server_tools=True)
+            else:
+                result = await search_repo.remove_entity(path)
             if result is False:
                 raise RuntimeError("remove_entity reported failure")
             return True

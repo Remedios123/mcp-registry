@@ -1442,6 +1442,8 @@ class SearchRepositoryBase(ABC):
     async def remove_entity(
         self,
         path: str,
+        *,
+        include_server_tools: bool = False,
     ) -> bool:
         """Remove entity from search index.
 

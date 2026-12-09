@@ -1671,6 +1671,21 @@ class TestReloadStateFromDisk:
 class TestRemoveServer:
     """Test server removal functionality."""
 
+    @pytest.mark.parametrize("requested,stored", [("/hr", "/hr/"), ("/hr/", "/hr")])
+    @pytest.mark.asyncio
+    async def test_removal_uses_stored_path_for_listed_alias(
+        self, requested, stored, server_service, mock_server_repository, mock_search_repository
+    ):
+        mock_server_repository.get.return_value = {"path": stored, "server_name": "HR"}
+        mock_server_repository.delete_with_versions.return_value = 1
+
+        assert await server_service.remove_server(requested)
+
+        mock_search_repository.remove_entity.assert_awaited_once_with(
+            stored, include_server_tools=True
+        )
+        mock_server_repository.delete_with_versions.assert_awaited_once_with(stored)
+
     @pytest.mark.asyncio
     async def test_remove_server_success(
         self,
@@ -1688,7 +1703,9 @@ class TestRemoveServer:
 
         # Assert
         assert result is True
-        mock_search_repository.remove_entity.assert_called_once_with(sample_server_dict["path"])
+        mock_search_repository.remove_entity.assert_called_once_with(
+            sample_server_dict["path"], include_server_tools=True
+        )
         mock_server_repository.delete_with_versions.assert_called_once_with(
             sample_server_dict["path"]
         )
@@ -1746,7 +1763,9 @@ class TestRemoveServer:
         await server_service.remove_server(sample_server_dict["path"])
 
         # Assert - verify search removal
-        mock_search_repository.remove_entity.assert_called_once_with(sample_server_dict["path"])
+        mock_search_repository.remove_entity.assert_called_once_with(
+            sample_server_dict["path"], include_server_tools=True
+        )
 
     @pytest.mark.asyncio
     async def test_remove_server_nonexistent_fails(
@@ -1783,7 +1802,9 @@ class TestRemoveServer:
 
         # Assert
         assert result is False
-        mock_search_repository.remove_entity.assert_called_once_with(sample_server_dict["path"])
+        mock_search_repository.remove_entity.assert_called_once_with(
+            sample_server_dict["path"], include_server_tools=True
+        )
         mock_server_repository.delete_with_versions.assert_called_once_with(
             sample_server_dict["path"]
         )

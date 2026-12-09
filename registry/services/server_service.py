@@ -1033,6 +1033,8 @@ class ServerService:
         # vault address holds the borrowed token, and it dies with the server document.
         # Needs include_credentials so the oauth_discovery block is present at all.
         existing = await self.get_server_info(path, include_credentials=True)
+        # The repository can resolve both slash spellings, but deletion matches stored IDs.
+        path = (existing or {}).get("path") or path
         prior_disc = (existing or {}).get("oauth_discovery") or {}
 
         if not await remove_from_search_index_with_retry(

@@ -1920,6 +1920,8 @@ class DocumentDBSearchRepository(SearchRepositoryBase):
     async def remove_entity(
         self,
         path: str,
+        *,
+        include_server_tools: bool = False,
     ) -> bool:
         """Remove entity from search index.
 
@@ -1930,7 +1932,15 @@ class DocumentDBSearchRepository(SearchRepositoryBase):
         collection = await self._get_collection()
 
         try:
-            result = await collection.delete_one({"_id": path})
+            if include_server_tools:
+                result = await collection.delete_many({
+                    "$or": [
+                        {"_id": path},
+                        {"entity_type": "mcp_tool", "server_path": path},
+                    ],
+                })
+            else:
+                result = await collection.delete_one({"_id": path})
             if result.deleted_count > 0:
                 logger.info(f"Removed entity '{path}' from search index")
             else:
