@@ -9,7 +9,7 @@
 | --- | --- |
 | CAS 联邦、工号、开放注册和预绑定 | Keycloak 保留原生 OIDC broker。运行 [configure-cas.py](keycloak/setup/configure-cas.py) 配置 CAS，支持 open 与 whitelist。员工工号经受保护的 Employee ID 属性进入 Keycloak 令牌。员工邮箱可空，管理员邮箱登录沿用 realm 配置。 |
 | UC 换票、刷新和补授权 | [cas-shim](cas-shim/README.md) 保留定点刷新、读时刷新及闲置截止。补授权回调检查实际 CAS 员工与发起员工一致。网关在原生代理完成工具授权后获取 UC，按部署允许的目标地址注入。 |
-| 单入口搜索与代调用 | 在上游 Registry Tools MCP 上保留 search_registry_tools 和 invoke_tool。两者使用当前员工的网关身份。调用经 Nginx 和 auth-server 再检查目标工具权限。搜索继续使用上游语义 API，另迁移了工具级向量和中文测试集。 |
+| 单入口搜索与代调用 | 在上游 Registry Tools MCP 上提供 `search_registry_tools`、`get_registry_tool_schema` 和 `invoke_tool`，三者均使用当前员工的网关身份。搜索复用上游语义 API 的工具向量和权限过滤。Schema 按需获取，调用前校验版本，并经 Nginx 和 auth-server 复核目标工具权限。 |
 | 传输权限和审计 | 沿用上游 scope 和签名审计身份，恢复后台的 MCP 传输和发现方法选项。受验证的 CAS 工号供员工审计显示。Windows 的搜索计数回退使用原生文件锁。 |
 | 客户端兼容 | 可启用同源 Keycloak OAuth，使用上游 /realms/ 与 /resources/ 代理和按服务的发现元数据。DeerFlow 仍使用单独的 Keycloak 客户端配置。 |
 | 启停、诊断、HR 和 Data MCP | 查看 [Windows 部署说明](deploy/windows/README.md)。HR 与 Data MCP 的业务适配器由各自项目提供。此仓库负责它们的注册、权限和运行接入。 |
@@ -17,6 +17,10 @@
 原生 Nginx 和 auth-server 承担数据面。旧 Python MCP 代理的环境变量
 MCP_PROXY_ENABLED 和员工转发令牌没有迁入。WorkBuddy 客户端持有网关令牌，
 UC 令牌由服务端使用。
+
+员工搜索默认要求工具余弦相似度严格大于 `0.60`，最多返回 100 条，默认省略完整 Schema。可用 `MCPGW_TOOL_SEARCH_MIN_SIMILARITY` 调整阈值。用本地 `bge-small-zh-v1.5` 和数据平台 17 个工具描述离线计算，三个 Cursor 问法在 `0.30` 时各有 17 条过线，在 `0.40` 时分别有 15、17、16 条，在 `0.60` 时分别有 3、4、1 条。目标工具均保留，相似度分别为 0.6399、0.7529、0.6578。该计算覆盖工具描述，WorkBuddy 登录、线上索引与权限仍需联调。
+
+删除 MCP 注册记录会同步删除工具向量。Linux 的 Keycloak DCR 清理默认仅生成报告，需管理员确认注册来源并登记内部客户端 ID。定时任务、试点阈值和现有服务 scope 的升级步骤见 [Linux 部署说明](deploy/linux/DEPLOY.md)。
 
 ## 配置迁移
 

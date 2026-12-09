@@ -1,0 +1,9 @@
+[Unit]
+Description=Check MCP Gateway Keycloak DCR clients daily for release %i
+
+[Timer]
+OnCalendar=*-*-* 03:20:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -55,6 +55,7 @@ services:
       MCPGW_BASE_URL: ${MCPGW_BASE_URL:-${REGISTRY_URL}/airegistry-tools}
       KEYCLOAK_INTERNAL_URL: ${KEYCLOAK_URL}
       MCPGW_HTTP_ALLOWED_HOSTS: mcpgw-server
+      MCPGW_TOOL_SEARCH_MIN_SIMILARITY: ${MCPGW_TOOL_SEARCH_MIN_SIMILARITY:-0.60}
     volumes:
       - /data/mcp-gateway/models:/app/registry/models:ro
       - /data/mcp-gateway/data/servers:/app/registry/servers
@@ -128,3 +129,17 @@ services:
       - ./deploy/linux/bootstrap.py:/setup/bootstrap.py:ro
       - ./keycloak/setup/configure-cas.py:/setup/configure-cas.py:ro
       - ./keycloak/import/realm-config.json:/setup/realm.json:ro
+  dcr-cleanup:
+    profiles: ["maintenance"]
+    image: local/mcp-cas-shim:${BUILD_VERSION}
+    user: "0:0"
+    entrypoint: ["bash", "/dcr/cleanup-stale-dcr-clients.sh"]
+    environment:
+      KEYCLOAK_ADMIN_URL: ${KEYCLOAK_URL}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM}
+      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+    volumes:
+      - ./keycloak/setup/cleanup-stale-dcr-clients.sh:/dcr/cleanup-stale-dcr-clients.sh:ro
+      - ./keycloak/setup/cleanup-stale-dcr-clients.py:/dcr/cleanup-stale-dcr-clients.py:ro
+      - /data/mcp-gateway/dcr-cleanup:/data/mcp-gateway/dcr-cleanup

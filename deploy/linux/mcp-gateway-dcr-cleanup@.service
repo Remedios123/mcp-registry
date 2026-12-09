@@ -1,0 +1,11 @@
+[Unit]
+Description=Check idle Keycloak DCR clients for MCP Gateway release %i
+Requires=docker.service
+After=docker.service
+RequiresMountsFor=/data/mcp-gateway
+
+[Service]
+Type=oneshot
+Environment=BUILD_VERSION=%i
+WorkingDirectory=/data/mcp-gateway/releases/%i
+ExecStart=/bin/bash deploy/linux/compose.sh run --rm --no-deps dcr-cleanup
