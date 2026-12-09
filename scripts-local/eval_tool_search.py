@@ -86,6 +86,7 @@ def _evaluate_case(
         "rank": rank,
         "leak": leaks,
         "got": got_names[:5],
+        "returned": len(results),
         "status": "leak" if leaks else ("hit" if hit else
                                         ("no_match_ok" if honest_empty else "miss")),
     }
@@ -162,21 +163,25 @@ def _write_report(
     lines = [
         f"# 工具检索评估报告({date.today().isoformat()})",
         "",
-        "| persona | 命中/总数 | Wilson 95% | MRR | 越权 |",
-        "|---|---|---|---|---|",
+        "| persona | 命中/总数 | Wilson 95% | MRR | 越权 | 平均返回工具数 |",
+        "|---|---|---|---|---|---|",
     ]
     for label, rows in per_persona.items():
         s = _summarize(rows)
+        avg_returned = sum(r.get("returned", 0) for r in rows) / len(rows) if rows else 0
         lines.append(f"| {label} | {s['hits']}/{s['total']} | "
                      f"[{s['wilson95'][0]}, {s['wilson95'][1]}] | {s['mrr']} | "
-                     f"{s['leaks']} |")
+                     f"{s['leaks']} | {avg_returned:.1f} |")
     violations = sum(_summarize(rows)["leaks"] for rows in per_persona.values())
     lines += ["", f"**越权断言: {'PASS (0 泄漏)' if violations == 0 else f'FAIL ({violations} 泄漏)'}**",
               "", "## 明细", ""]
     for label, rows in per_persona.items():
         lines.append(f"### {label}")
         for r in rows:
-            lines.append(f"- {r['status']:>12} | {r['query']} | {','.join(r['got']) or '(空)'}")
+            lines.append(
+                f"- {r['status']:>12} | {r['query']} | "
+                f"返回 {r.get('returned', 0)} | {','.join(r['got']) or '(空)'}"
+            )
     report = out_dir / f"eval-report-{date.today().isoformat()}.md"
     report.write_text("\n".join(lines) + "\n", encoding="utf-8")
     raw = out_dir / f"eval-raw-{date.today().isoformat()}.json"

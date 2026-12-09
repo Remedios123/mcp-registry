@@ -473,6 +473,9 @@ class SemanticSearchRequest(BaseModel):
     max_results: int = Field(
         default=10, ge=1, le=50, description="Maximum results per entity collection"
     )
+    tool_candidate_limit: int | None = Field(
+        default=None, ge=1, le=300, description="Candidate budget for tool-only text searches"
+    )
     include_draft: bool = Field(
         default=False,
         description="Include draft assets in search results",
@@ -514,6 +517,9 @@ class SemanticSearchResponse(BaseModel):
     total_skills: int = 0
     total_virtual_servers: int = 0
     total_custom: int = 0
+    tool_candidates_truncated: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
 
 
 async def _hide_blocked_virtual_tools(
@@ -797,6 +803,12 @@ async def semantic_search(
 
     # Determine the effective text query after removing #tag tokens
     effective_query = search_query.strip()
+    tool_budget = request.tool_candidate_limit
+    if tool_budget is not None and (request.entity_types != ["mcp_tool"] or not effective_query):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="tool_candidate_limit requires a text query and entity_types=['mcp_tool'].",
+        )
 
     # Validate: must have either a text query or tags
     if not effective_query and not required_tags:
@@ -821,7 +833,7 @@ async def semantic_search(
             raw_results = await search_repo.search(
                 query=effective_query,
                 entity_types=request.entity_types,
-                max_results=request.max_results,
+                max_results=tool_budget or request.max_results,
                 include_draft=request.include_draft,
                 include_deprecated=request.include_deprecated,
                 include_disabled=request.include_disabled,
@@ -999,6 +1011,7 @@ async def semantic_search(
     # not issue a block lookup per row.
     blocked_cache: dict[str, set[str]] = {}
     append_mcp_cache: dict[str, bool | None] = {}
+    missing_tool_servers: set[str] = set()
     for tool in raw_results.get("tools", []):
         server_path = tool.get("server_path", "")
         server_name = tool.get("server_name", "")
@@ -1027,8 +1040,13 @@ async def semantic_search(
         tool_endpoint_url = server_endpoint_map.get(server_path)
         if tool_endpoint_url is None:
             # Server not in filtered results, compute endpoint_url
+            if server_path in missing_tool_servers:
+                continue
             if server_path not in append_mcp_cache:
                 tool_server_info = await server_service.get_server_info(server_path)
+                if tool_budget is not None and not tool_server_info:
+                    missing_tool_servers.add(server_path)
+                    continue
                 append_mcp_cache[server_path] = (tool_server_info or {}).get("append_mcp_path")
             tool_endpoint_url = _compute_endpoint_url(
                 path=server_path,
@@ -1393,6 +1411,9 @@ async def semantic_search(
         total_skills=len(filtered_skills),
         total_virtual_servers=len(filtered_virtual_servers),
         total_custom=len(filtered_custom),
+        tool_candidates_truncated=(
+            tool_budget is not None and len(raw_results.get("tools", [])) >= tool_budget
+        ),
     )
 
 

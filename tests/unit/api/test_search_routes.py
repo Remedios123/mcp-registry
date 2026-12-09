@@ -909,6 +909,40 @@ class TestUserCanAccessAgent:
 @pytest.mark.api
 @pytest.mark.search
 class TestSemanticSearchSuccess:
+    @pytest.mark.asyncio
+    async def test_tool_candidate_budget_counts_before_filtering_but_returns_only_allowed(
+        self, mock_http_request, mock_search_repo, regular_user_context
+    ):
+        mock_search_repo.search.return_value = {"tools": [
+            {
+                "server_path": path,
+                "server_name": path.lstrip("/"),
+                "tool_name": name,
+                "similarity_score": 0.75,
+            }
+            for path, name in (
+                ("/currenttime", "visible"),
+                ("/currenttime", "hidden"),
+                ("/deleted", "orphaned"),
+            )
+        ]}
+        regular_user_context["accessible_servers"] = ["/currenttime", "/deleted"]
+        regular_user_context["accessible_tools"] = {
+            "/currenttime": {"visible"}, "/deleted": {"orphaned"}
+        }
+
+        response = await semantic_search(
+            mock_http_request,
+            SemanticSearchRequest(query="查用量", entity_types=["mcp_tool"], tool_candidate_limit=3),
+            regular_user_context,
+            mock_search_repo,
+        )
+
+        assert mock_search_repo.search.await_args.kwargs["max_results"] == 3
+        assert [hit.tool_name for hit in response.tools] == ["visible"]
+        assert response.tools[0].similarity_score == 0.75
+        assert response.tool_candidates_truncated is True
+
     """Tests for successful semantic search endpoint operations."""
 
     @pytest.mark.asyncio

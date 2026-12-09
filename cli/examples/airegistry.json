@@ -1,6 +1,6 @@
 {
   "server_name": "AI Registry tools",
-  "description": "Find and call enterprise tools you are authorized to use as the signed-in employee. Search in natural language in Chinese or English, for example 「有什么工具能查假期余额」. You can also discover and list MCP servers, agents, and skills in the AI Registry.",
+  "description": "用当前员工身份查询有权限的企业数据，例如「我还剩多少假」或「查上周 Cursor 模型用量」。用 search_registry_tools 找工具，用 get_registry_tool_schema 读取定义，再用 invoke_tool 查询。支持中英文自然语言。",
   "path": "/airegistry-tools/",
   "proxy_pass_url": "http://mcpgw-server:8003/",
   "supported_transports": ["streamable-http"],

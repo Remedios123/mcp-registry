@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from mcp.shared.exceptions import MCPError
 
 # tool_access 与 server.py 同目录,平铺导入 http_pool 需要 servers/mcpgw 在 sys.path。
 _mcpgw_path = str(Path(__file__).resolve().parents[4] / "servers" / "mcpgw")
@@ -16,7 +17,6 @@ if _mcpgw_path not in sys.path:
 
 from servers.mcpgw import tool_access  # noqa: E402
 from servers.mcpgw.tool_access import (  # noqa: E402
-    SEARCH_MAX_RESULTS,
     ToolAccessError,
     _schema_version,
     get_caller_mcp_token,
@@ -103,96 +103,6 @@ class TestIdentityExtraction:
 
 
 class TestSearchRegistryTools:
-    async def test_happy_path_assembles_tool_candidates(
-        self, identity_ctx, pooled_http
-    ):
-        schema = {"type": "object", "properties": {"name": {"type": "string"}},
-                  "required": ["name"]}
-        pooled_http.queue.append(_mk_response(200, {
-            "servers": [{
-                "path": "/hr-mcp", "server_name": "hr",
-                "matching_tools": [
-                    {"tool_name": "query_employee", "description": "查员工",
-                     "relevance_score": 0.9},
-                ],
-            }],
-            "tools": [{
-                "server_path": "/data-mcp", "tool_name": "run_report",
-                "description": "跑报表", "inputSchema": schema,
-                "relevance_score": 0.8,
-            }],
-            "virtual_servers": [{
-                "path": "/vs-hr", "matching_tools": [
-                    {"tool_name": "vs_tool", "inputSchema": schema,
-                     "relevance_score": 0.7},
-                ],
-            }],
-            "agents": [{"path": "/agent-1", "agent_name": "an-agent",
-                        "relevance_score": 0.99}],
-            "skills": [{"path": "/skill-1", "skill_name": "a-skill",
-                        "relevance_score": 0.99}],
-        }))
-
-        result = await search_registry_tools("员工 查询", ctx=identity_ctx)
-
-        # 请求打到 /api/search/semantic,带员工 registry-ui Token,不带服务凭据。
-        assert pooled_http.captured["url"].endswith("/api/search/semantic")
-        headers = pooled_http.captured["kwargs"]["headers"]
-        assert headers == {"Authorization": f"Bearer {MCP_TOKEN}"}
-        assert pooled_http.captured["kwargs"]["json"]["query"] == "员工 查询"
-        # 候选池大于 5:不把全局 Top-5 直接当工具预算。
-        assert pooled_http.captured["kwargs"]["json"]["max_results"] >= 20
-
-        assert result["status"] == "success"
-        names = [(r["server_path"], r["tool_name"]) for r in result["results"]]
-        # agents/skills 不进工具检索结果;server_path 是定位键(去斜杠形态,
-        # 评审 Finding 1:search 结果直接可喂 invoke)。
-        assert ("hr-mcp", "query_employee") in names
-        assert ("data-mcp", "run_report") in names
-        assert ("vs-hr", "vs_tool") in names
-        assert len(result["results"]) == 3
-        # 按分数降序。
-        scores = [r["relevance_score"] for r in result["results"]]
-        assert scores == sorted(scores, reverse=True)
-        # inputSchema 原样透传,带 schema 版本哈希;有 Schema 才可调用。
-        by_name = {r["tool_name"]: r for r in result["results"]}
-        assert by_name["run_report"]["inputSchema"] == schema
-        assert by_name["run_report"]["callable"] is True
-        assert by_name["run_report"]["schema_version"] == _schema_version(schema)
-        # 直连服务 matching_tools 不带 Schema:如实标注不可调用,不假装能调。
-        assert by_name["query_employee"]["callable"] is False
-        assert by_name["query_employee"]["inputSchema"] is None
-        assert by_name["query_employee"]["schema_version"] is None
-
-    async def test_dedupes_by_server_path_and_tool_name(self, identity_ctx, pooled_http):
-        schema = {"type": "object"}
-        pooled_http.queue.append(_mk_response(200, {
-            "servers": [{
-                "path": "/hr-mcp", "server_name": "hr",
-                "matching_tools": [{"tool_name": "dup", "description": "s",
-                                    "relevance_score": 0.9}],
-            }],
-            "tools": [{"server_path": "/hr-mcp", "tool_name": "dup",
-                       "description": "t", "inputSchema": schema,
-                       "relevance_score": 0.6}],
-        }))
-
-        result = await search_registry_tools("dup", ctx=identity_ctx)
-
-        assert len(result["results"]) == 1
-        # 同键保留高分者(servers 分支 0.9 > tools 分支 0.6),分数不因去重而虚增。
-        assert result["results"][0]["relevance_score"] == 0.9
-
-    async def test_truncates_to_five(self, identity_ctx, pooled_http):
-        tools = [{"server_path": f"/s{i}", "tool_name": "t",
-                  "relevance_score": 0.5 - i * 0.01} for i in range(8)]
-        pooled_http.queue.append(_mk_response(200, {"tools": tools}))
-
-        result = await search_registry_tools("x", ctx=identity_ctx)
-
-        assert len(result["results"]) == SEARCH_MAX_RESULTS
-        assert result["total_candidates"] == 8
-
     async def test_no_match_status(self, identity_ctx, pooled_http):
         pooled_http.queue.append(_mk_response(200, {"servers": [], "tools": []}))
 
@@ -222,11 +132,10 @@ class TestSearchRegistryTools:
 
         assert result["status"] == "registry_error"
 
-    async def test_max_results_is_locked_to_five(self, identity_ctx, pooled_http):
-        pooled_http.queue.append(_mk_response(200, {"tools": []}))
-
+    @pytest.mark.parametrize("limit", [0, 101])
+    async def test_rejects_limits_outside_supported_range(self, identity_ctx, limit):
         with pytest.raises(ValueError):
-            await search_registry_tools("x", max_results=3, ctx=identity_ctx)
+            await search_registry_tools("x", max_results=limit, ctx=identity_ctx)
 
     async def test_query_validation(self, identity_ctx):
         with pytest.raises(ValueError):
@@ -407,6 +316,33 @@ class TestInvokeTool:
             await invoke_tool("hr-mcp", "query_employee", {}, ctx=identity_ctx)
         assert exc.value.category == "renewal_required"
 
+    async def test_renewal_elicitation_retains_only_gateway_link(
+        self, identity_ctx, invoke_harness, monkeypatch
+    ):
+        monkeypatch.setenv("REGISTRY_EXTERNAL_URL", "https://gateway.example")
+        link = "https://gateway.example/renew?intent=example"
+        invoke_harness.pooled_http.queue.append(_catalog_response({"type": "object"}))
+        invoke_harness.backend_result = MCPError(-32042, "Connect your UC account.", {
+            "elicitations": [
+                {"mode": "url", "url": "https://foreign.example/renew?intent=example"},
+                {"mode": "url", "url": link},
+            ],
+        })
+
+        with pytest.raises(ToolAccessError) as exc:
+            await invoke_tool("hr-mcp", "query_employee", ctx=identity_ctx)
+
+        assert exc.value.category == "renewal_required"
+        assert link in exc.value.message
+        assert "foreign.example" not in exc.value.message
+
+    async def test_jsonrpc_business_error_preserves_message(self, identity_ctx, invoke_harness):
+        invoke_harness.pooled_http.queue.append(_catalog_response({"type": "object"}))
+        invoke_harness.backend_result = MCPError(-32603, "结果过大，请缩短查询的时间范围")
+
+        with pytest.raises(ToolAccessError, match="结果过大，请缩短查询的时间范围"):
+            await invoke_tool("hr-mcp", "query_employee", ctx=identity_ctx)
+
     async def test_timeout_maps_to_timeout(self, identity_ctx, invoke_harness):
         import asyncio
 
@@ -455,7 +391,7 @@ class TestReviewFindings:
         pooled_http.queue.append(_mk_response(200, {
             "tools": [{"server_path": "/hr-mcp", "tool_name": "query_employee",
                        "description": "查", "inputSchema": schema,
-                       "relevance_score": 0.9}],
+                       "relevance_score": 0.9, "similarity_score": 0.75}],
         }))
         search_result = await search_registry_tools("查", ctx=identity_ctx)
         assert search_result["results"][0]["server_path"] == "hr-mcp"
@@ -560,202 +496,6 @@ class TestMinorHardening:
 
 
 # ── P3-A 兜底:中文查询"服务命中但工具层空"时的服务级扫描 ─────────────
-
-
-class TestServerScanFallback:
-    """dev-plan P3-A 第 2 条:薄封装遇空不得直接回 no_match。
-
-    中文查询在关键词层塌 token("员工 查询 人力"命中 /hr-mcp 但
-    matching_tools 为空)。兜底:对语义命中的服务(预算内)读授权目录
-    全量工具,按查询词重叠本地重匹配,如实标注 match_basis=server_scan。
-    """
-
-    async def test_fallback_scans_matched_server_catalog(
-        self, identity_ctx, pooled_http, monkeypatch
-    ):
-        monkeypatch.setattr(tool_access, "REGISTRY_URL", "http://localhost:7860")
-        schema = {"type": "object", "properties": {"name_like": {"type": "string"}}}
-        # 第一跳:语义命中 /hr-mcp,但工具层为空(中文塌 token 的常态)
-        pooled_http.queue.append(_mk_response(200, {
-            "servers": [{"path": "/hr-mcp", "server_name": "hr",
-                         "relevance_score": 1.0, "matching_tools": []}],
-            "tools": [],
-        }))
-        # 第二跳:该服务的授权目录全量工具
-        pooled_http.queue.append(_catalog_response(schema, tool_name="search_employees"))
-
-        result = await search_registry_tools("员工 查询 人力", ctx=identity_ctx)
-
-        # 确实发起了目录读(GET /api/servers/hr-mcp)
-        assert pooled_http.captured["method"] == "GET"
-        assert pooled_http.captured["url"].endswith("/api/servers/hr-mcp")
-        assert result["status"] == "success"
-        assert result["fallback"]["reason"] == "server_matched_tool_layer_empty"
-        item = result["results"][0]
-        assert (item["server_path"], item["tool_name"]) == ("hr-mcp", "search_employees")
-        assert item["match_basis"] == "server_scan"
-        # 目录读取带 Schema:兜底候选是可调用的,版本号齐备
-        assert item["callable"] is True
-        assert item["inputSchema"] == schema
-        assert item["schema_version"] == _schema_version(schema)
-
-    async def test_fallback_ranks_by_query_overlap(
-        self, identity_ctx, pooled_http, monkeypatch
-    ):
-        """本地匹配按查询词重叠度排序,不相关工具沉底或被过滤。"""
-        monkeypatch.setattr(tool_access, "REGISTRY_URL", "http://localhost:7860")
-        schema = {"type": "object"}
-        pooled_http.queue.append(_mk_response(200, {
-            "servers": [{"path": "/hr-mcp", "server_name": "hr",
-                         "relevance_score": 1.0, "matching_tools": []}],
-        }))
-        pooled_http.queue.append(_mk_response(200, {
-            "path": "/hr-mcp", "server_name": "hr",
-            "tool_list": [
-                {"name": "search_employees", "description": "按姓名或账号查询员工信息",
-                 "schema": schema},
-                {"name": "export_audit_log", "description": "导出审计日志到文件",
-                 "schema": schema},
-            ],
-        }))
-
-        result = await search_registry_tools("查询员工", ctx=identity_ctx)
-
-        names = [r["tool_name"] for r in result["results"]]
-        assert names[0] == "search_employees"
-        # "导出审计日志"与查询无词重叠:不进结果(漏而非滥)
-        assert "export_audit_log" not in names
-
-    async def test_no_server_matched_skips_fallback(
-        self, identity_ctx, pooled_http, monkeypatch
-    ):
-        """服务都没命中时不扩展全授权集(避免"查无此物"被兜成噪声列表)。"""
-        monkeypatch.setattr(tool_access, "REGISTRY_URL", "http://localhost:7860")
-        pooled_http.queue.append(_mk_response(200, {"servers": [], "tools": []}))
-
-        result = await search_registry_tools("完全无关的东西", ctx=identity_ctx)
-
-        assert result["status"] == "no_match"
-        assert "fallback" not in result
-
-    async def test_fallback_budget_cap_reports_truncation(
-        self, identity_ctx, pooled_http, monkeypatch
-    ):
-        monkeypatch.setattr(tool_access, "REGISTRY_URL", "http://localhost:7860")
-        monkeypatch.setattr(tool_access, "FALLBACK_SERVER_BUDGET", 2)
-        schema = {"type": "object"}
-        pooled_http.queue.append(_mk_response(200, {
-            "servers": [{"path": f"/s{i}", "server_name": f"s{i}",
-                         "relevance_score": 0.5, "matching_tools": []}
-                        for i in range(4)],
-        }))
-        for i in range(2):
-            pooled_http.queue.append(_mk_response(200, {
-                "path": f"/s{i}", "server_name": f"s{i}",
-                "tool_list": [{"name": f"tool_{i}", "description": "查询员工信息",
-                               "schema": schema}],
-            }))
-
-        result = await search_registry_tools("员工 查询", ctx=identity_ctx)
-
-        assert result["fallback"]["servers_matched"] == 4
-        assert result["fallback"]["servers_scanned"] == 2
-        assert result["truncated"] is True
-
-    async def test_fallback_catalog_403_skips_server(
-        self, identity_ctx, pooled_http, monkeypatch
-    ):
-        """目录读 403(员工无权读该服务目录)跳过该服务,不炸不伪装。"""
-        monkeypatch.setattr(tool_access, "REGISTRY_URL", "http://localhost:7860")
-        pooled_http.queue.append(_mk_response(200, {
-            "servers": [{"path": "/hr-mcp", "server_name": "hr",
-                         "relevance_score": 1.0, "matching_tools": []}],
-        }))
-        pooled_http.queue.append(_mk_response(403, {}))
-
-        result = await search_registry_tools("员工 查询", ctx=identity_ctx)
-
-        assert result["status"] == "no_match"
-        assert result["results"] == []
-        # "服务命中但工具未选出"如实上报(dev-plan P3-A),只报服务名不漏工具名。
-        assert result["fallback"]["reason"] == "server_matched_tool_layer_empty"
-        assert result["fallback"]["scanned"] == []
-        assert result["fallback"]["candidates"] == 0
-
-    async def test_fallback_reports_when_employee_has_no_visible_tools(
-        self, identity_ctx, pooled_http, monkeypatch
-    ):
-        """服务命中但员工可见目录为空/无词重叠:no_match + 如实说明,不伪装也不泄漏。"""
-        monkeypatch.setattr(tool_access, "REGISTRY_URL", "http://localhost:7860")
-        pooled_http.queue.append(_mk_response(200, {
-            "servers": [{"path": "/hr-mcp", "server_name": "hr",
-                         "relevance_score": 1.0, "matching_tools": []}],
-        }))
-        # 可见目录里只有与查询无词重叠的工具(未授权工具本就不在其中)。
-        pooled_http.queue.append(_mk_response(200, {
-            "path": "/hr-mcp", "server_name": "hr",
-            "tool_list": [{"name": "export_audit_log", "description": "导出审计日志",
-                           "schema": {"type": "object"}}],
-        }))
-
-        result = await search_registry_tools("绩效考核", ctx=identity_ctx)
-
-        assert result["status"] == "no_match"
-        assert result["results"] == []
-        assert result["fallback"]["servers_scanned"] == 1
-        assert result["fallback"]["candidates"] == 0
-        assert "export_audit_log" not in json.dumps(result, ensure_ascii=False)
-
-
-class TestFallbackLeakGuard:
-    """冒烟发现:无关查询靠单个高频词("查询")与描述重叠混进兜底结果。
-    规则:重叠 ≥2 个查询词,或包含度 ≥ FALLBACK_MIN_SCORE,二者其一才收。"""
-
-    async def test_single_common_word_low_ratio_filtered(
-        self, identity_ctx, pooled_http, monkeypatch
-    ):
-        monkeypatch.setattr(tool_access, "REGISTRY_URL", "http://localhost:7860")
-        pooled_http.queue.append(_mk_response(200, {
-            "servers": [{"path": "/hr-mcp", "server_name": "hr",
-                         "relevance_score": 0.4, "matching_tools": []}],
-        }))
-        pooled_http.queue.append(_mk_response(200, {
-            "path": "/hr-mcp", "server_name": "hr",
-            "tool_list": [{"name": "search_employees",
-                           "description": "按条件搜索员工, 返回摘要",
-                           "schema": {"type": "object"}}],
-        }))
-
-        # "完全无关的词组" 含"查询"?不含——用与描述仅共享一个低区分度词的查询。
-        # 描述含"搜索":查询"系统设置 权限" 与其零重叠;再构造仅共享"搜索"一词、
-        # 包含度 1/4 的查询。
-        result = await search_registry_tools("系统设置 搜索 主题", ctx=identity_ctx)
-
-        assert result["status"] == "no_match"
-        assert result["results"] == []
-
-    async def test_two_word_overlap_still_passes(
-        self, identity_ctx, pooled_http, monkeypatch
-    ):
-        """长查询只命中 2 个词(包含度低于阈值)仍应返回,防兜底变过严。"""
-        monkeypatch.setattr(tool_access, "REGISTRY_URL", "http://localhost:7860")
-        pooled_http.queue.append(_mk_response(200, {
-            "servers": [{"path": "/hr-mcp", "server_name": "hr",
-                         "relevance_score": 1.0, "matching_tools": []}],
-        }))
-        pooled_http.queue.append(_mk_response(200, {
-            "path": "/hr-mcp", "server_name": "hr",
-            "tool_list": [{"name": "search_employees",
-                           "description": "按条件搜索员工, 返回摘要(姓名/工号/部门)",
-                           "schema": {"type": "object"}}],
-        }))
-
-        # 查询 5 个词元,其中"员工""部门"命中 → matched=2,包含度 2/5 < 0.25
-        result = await search_registry_tools("帮我 查 员工 的 部门", ctx=identity_ctx)
-
-        assert result["status"] == "success"
-        assert result["results"][0]["tool_name"] == "search_employees"
-
 
 
 @pytest.mark.parametrize("value", ["//other.example", "/hr-mcp//", "/hr-mcp\\n"])

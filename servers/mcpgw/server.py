@@ -43,6 +43,8 @@ from observability_bootstrap import (
     track_tool,
 )
 from starlette.responses import JSONResponse
+from tool_access import SEARCH_MAX_RESULTS, ToolAccessError
+from tool_access import get_registry_tool_schema as _get_registry_tool_schema_impl
 from tool_access import invoke_tool as _invoke_tool_impl
 from tool_access import search_registry_tools as _search_registry_tools_impl
 
@@ -314,12 +316,15 @@ async def _lifespan(_server: FastMCP) -> AsyncIterator[dict[str, Any]]:
 mcp = FastMCP(
     "AI Registry",
     instructions=(
-        "For employee business tasks, first use search_registry_tools to find "
-        "tools you are authorized to use by describing what you need in natural "
-        "language, then use invoke_tool with a result where callable=true. Pass "
-        "its server_path and tool_name. Use its schema_version for "
-        "expected_schema_version and its inputSchema to build arguments. "
-        "The gateway uses the signed-in employee identity for both steps. "
+        "Use the company tools for questions about internal business data, such as "
+        "「我还剩多少假」 or 「查上周 Cursor 模型用量」. Start with search_registry_tools "
+        "using the employee's own words. If they only ask what tools are available, "
+        "summarize the matches. To fetch data, choose a callable result, call "
+        "get_registry_tool_schema with its server_path and tool_name, then pass "
+        "matching arguments and the schema_version as expected_schema_version to "
+        "invoke_tool. All three steps use the signed-in employee's permissions. "
+        "When a business system requests authorization, show its link and wait "
+        "for the employee to finish before retrying. "
         "For catalog discovery, start with search_registry to find MCP servers, "
         "agents, or skills by describing what you need in natural language. Once "
         "you find a useful MCP server, you can use its tools in one of two ways. "
@@ -1590,52 +1595,54 @@ async def healthcheck(ctx: Context | None = None) -> dict[str, Any]:
 @track_tool()
 async def search_registry_tools(
     query: str,
-    max_results: int = 5,
+    max_results: int = SEARCH_MAX_RESULTS,
+    include_schema: bool = False,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
-    """
-    Search for invocable business tools by capability, scoped to the current
-    user's authorization. Pair it with invoke_tool: search first, then call.
+    """Find the signed-in employee's tools for internal business data.
 
-    Use this ALSO as tool discovery: when unsure WHICH tool fits a task, search
-    here first ("find a tool to do X", "有什么工具可以查X", "我该用什么工具",
-    "查询可用的工具", "discover available tools") and invoke what comes back.
-
-    Unlike search_registry (the full catalog discovery tool), this returns ONLY
-    tools the current employee is authorized to use, each with its full
-    inputSchema so the arguments for invoke_tool can be assembled without
-    guessing. Authorization is enforced server-side by the registry.
+    Search in natural language, for example 「我还剩多少假」 or
+    「查上周 Cursor 模型用量」. Results identify the service and tool and include
+    a short description. To run a result with callable=true, fetch its
+    definition using get_registry_tool_schema, then call invoke_tool. If the
+    employee only asks what is available, summarize the results.
 
     Args:
-        query: What capability you need, in natural language (Chinese or English)
-        max_results: Must be 5 (pilot contract; other values are rejected)
-        ctx: Internal request context carrying the employee identity; do not set
-
-    Returns:
-        Dictionary with:
-        - status: "success", "no_match", "auth_failed" (employee identity
-          unavailable) or "registry_error"; an auth failure is never reported
-          as no_match
-        - results: up to 5 candidates, each with server_path (the route key
-          invoke_tool expects), tool_name, description, inputSchema,
-          schema_version, relevance_score and callable. Candidates with
-          callable=false lack a usable schema in the catalog and must not be
-          invoked
-        - total_candidates: how many authorized tool candidates were found
-          before truncation
-
-    no_match means nothing matched within the current authorization scope; it
-    does not prove the capability does not exist. Pass schema_version back to
-    invoke_tool as expected_schema_version so stale-definition calls are
-    refused.
+        query: Capability or internal data to find, in Chinese or English.
+        max_results: Maximum matching tools to return, from 1 to 100.
+        include_schema: Include full definitions and version hashes if needed.
+        ctx: Internal employee context.
     """
-    logger.info(f"search_registry_tools called: query length={len(query or '')}")
+    logger.info("search_registry_tools called: query length=%d", len(query or ""))
     try:
-        return await _search_registry_tools_impl(query, max_results, ctx)
-    except ValueError as e:
-        logger.warning(f"search_registry_tools validation error: {e}")
-        return {"status": "failed", "query": query, "results": [],
-                "error": str(e)}
+        return await _search_registry_tools_impl(
+            query, max_results, ctx, include_schema=include_schema
+        )
+    except ValueError as exc:
+        logger.warning("search_registry_tools validation error: %s", exc)
+        return {"status": "failed", "query": query, "results": [], "error": str(exc)}
+
+
+@mcp.tool()
+@track_tool()
+async def get_registry_tool_schema(
+    server_path: str,
+    tool_name: str,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Read the complete input Schema for one authorized internal tool.
+
+    Copy server_path and tool_name from search_registry_tools. Use the
+    returned inputSchema to assemble arguments and pass schema_version to
+    invoke_tool as expected_schema_version. This reads the directory without
+    running the tool or requesting a credential for the business system.
+    """
+    try:
+        return await _get_registry_tool_schema_impl(server_path, tool_name, ctx)
+    except ToolAccessError as exc:
+        from fastmcp.exceptions import ToolError
+
+        raise ToolError(str(exc)) from None
 
 
 @mcp.tool()
@@ -1649,7 +1656,7 @@ async def invoke_tool(
 ) -> dict[str, Any]:
     """
     Invoke a business tool on behalf of the current employee. Resolve the
-    target with search_registry_tools first.
+    target with search_registry_tools and get_registry_tool_schema first.
 
     The target is resolved ONLY from the trusted registry catalog:
     server_path must be a registered route key (e.g. "hr-mcp"), never a URL,
@@ -1664,10 +1671,8 @@ async def invoke_tool(
             segment; this gateway's own entry is rejected)
         tool_name: Original tool name from search results
         arguments: Arguments matching the tool's inputSchema
-        expected_schema_version: The schema_version the caller saw when
-            searching. If the definition has changed since, the call is
-            refused and a re-search is required. Omit only when the caller
-            does not know the version (weaker guarantee)
+        expected_schema_version: The schema_version from get_registry_tool_schema.
+            If the definition changes, fetch the Schema again before retrying.
         ctx: Internal request context carrying the employee identity; do not set
 
     Returns:
@@ -1679,15 +1684,21 @@ async def invoke_tool(
     employee identity unavailable, [permission] no access to the target,
     [not_found] unknown server/tool, [bad_target] illegal or recursive
     target, [invalid_arguments] arguments violate the schema,
-    [schema_changed] definition changed since the search,
+    [schema_changed] definition changed since the Schema lookup,
     [definition_missing] no usable schema in the catalog,
     [renewal_required] business token missing or expired (the message carries
     the /renew entry), [upstream] registry or backend failure, [timeout] the
     business call timed out (no automatic retry).
     """
     logger.info(f"invoke_tool called: server_path={server_path!r} tool={tool_name!r}")
-    return await _invoke_tool_impl(
-        server_path, tool_name, arguments, expected_schema_version, ctx)
+    try:
+        return await _invoke_tool_impl(
+            server_path, tool_name, arguments, expected_schema_version, ctx
+        )
+    except ToolAccessError as exc:
+        from fastmcp.exceptions import ToolError
+
+        raise ToolError(str(exc)) from None
 
 
 if __name__ == "__main__":
