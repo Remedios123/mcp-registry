@@ -11,6 +11,7 @@ Supports two auth modes:
 
 import asyncio
 import contextlib
+import json
 import logging
 import mimetypes
 import os
@@ -1645,7 +1646,7 @@ async def get_registry_tool_schema(
         raise ToolError(str(exc)) from None
 
 
-@mcp.tool()
+@mcp.tool(output_schema={"type": "object", "additionalProperties": True})
 @track_tool()
 async def invoke_tool(
     server_path: str,
@@ -1653,7 +1654,7 @@ async def invoke_tool(
     arguments: dict[str, Any] | None = None,
     expected_schema_version: str | None = None,
     ctx: Context | None = None,
-) -> dict[str, Any]:
+) -> Any:
     """
     Invoke a business tool on behalf of the current employee. Resolve the
     target with search_registry_tools and get_registry_tool_schema first.
@@ -1689,6 +1690,7 @@ async def invoke_tool(
     [renewal_required] business token missing or expired (the message carries
     the /renew entry), [upstream] registry or backend failure, [timeout] the
     business call timed out (no automatic retry).
+    Structured business failures preserve the backend's code, message and retryable flag.
     """
     logger.info(f"invoke_tool called: server_path={server_path!r} tool={tool_name!r}")
     try:
@@ -1698,6 +1700,14 @@ async def invoke_tool(
     except ToolAccessError as exc:
         from fastmcp.exceptions import ToolError
 
+        if exc.details is not None:
+            from fastmcp.tools import ToolResult
+
+            return ToolResult(
+                content=json.dumps(exc.details, ensure_ascii=False),
+                structured_content=exc.details,
+                is_error=True,
+            )
         raise ToolError(str(exc)) from None
 
 

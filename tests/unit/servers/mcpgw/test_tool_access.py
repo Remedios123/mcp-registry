@@ -302,6 +302,24 @@ class TestInvokeTool:
         assert exc.value.category == "upstream"
         assert "业务失败" in str(exc.value)
 
+    async def test_preserves_business_error_fields(self, identity_ctx, invoke_harness):
+        invoke_harness.pooled_http.queue.append(_catalog_response({"type": "object"}))
+        details = {
+            "code": "sql_error",
+            "message": "时间字段不支持所选操作符",
+            "retryable": False,
+            "log_id": "asset-log-123",
+        }
+        invoke_harness.backend_result = SimpleNamespace(
+            is_error=True,
+            content=[],
+            structured_content={**details, "debug": "irrelevant upstream payload"},
+        )
+
+        with pytest.raises(ToolAccessError) as exc:
+            await invoke_tool("hr-mcp", "query_employee", {}, ctx=identity_ctx)
+        assert exc.value.details == details
+
     async def test_renewal_hint_maps_to_renewal_required(
         self, identity_ctx, invoke_harness
     ):

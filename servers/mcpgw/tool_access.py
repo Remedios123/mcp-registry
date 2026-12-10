@@ -66,9 +66,12 @@ _URL_ELICITATION_REQUIRED = -32042
 class ToolAccessError(Exception):
     """新工具的归一化错误:category 供 MCP isError 文本与调用方区分。"""
 
-    def __init__(self, category: str, message: str) -> None:
+    def __init__(
+        self, category: str, message: str, *, details: dict[str, Any] | None = None
+    ) -> None:
         self.category = category
         self.message = message
+        self.details = details
         super().__init__(f"[{category}] {message}")
 
 
@@ -350,6 +353,31 @@ def _content_texts(content: Any) -> list[str]:
     return texts
 
 
+def _business_error_details(value: Any) -> dict[str, Any] | None:
+    """Keep the documented error fields from an upstream tool result."""
+    if not isinstance(value, dict):
+        return None
+    code = value.get("code")
+    message = value.get("message")
+    retryable = value.get("retryable")
+    if (
+        not isinstance(code, str)
+        or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code)
+        or not isinstance(message, str)
+        or not message.strip()
+        or not isinstance(retryable, bool)
+    ):
+        return None
+    details = {"code": code, "message": message, "retryable": retryable}
+    log_id = value.get("log_id")
+    if isinstance(log_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", log_id):
+        details["log_id"] = log_id
+    matched_rows = value.get("matched_rows")
+    if type(matched_rows) is int and matched_rows >= 0:
+        details["matched_rows"] = matched_rows
+    return details
+
+
 def _renewal_link(error: MCPError) -> str | None:
     if not isinstance(error.data, dict) or not isinstance(error.data.get("elicitations"), list):
         return None
@@ -540,12 +568,18 @@ async def invoke_tool(
                     f"{path} 需要业务授权。{exc.message} 请打开 {link}，完成后重试。",
                 ) from exc
             raise ToolAccessError(C_UPSTREAM, f"{path} 返回的业务授权链接不可用") from exc
+        details = _business_error_details(exc.data)
+        if details is not None:
+            raise ToolAccessError(C_UPSTREAM, details["message"], details=details) from exc
         raise ToolAccessError(C_UPSTREAM, exc.message or f"调用 {path}/{tool_name} 失败") from exc
     except Exception as exc:  # mcp SDK 的协议/连接错误统一按上游故障归一
         raise ToolAccessError(
             C_UPSTREAM, f"调用 {path}/{tool_name} 失败") from exc
 
     if result.is_error:
+        details = _business_error_details(result.structured_content)
+        if details is not None:
+            raise ToolAccessError(C_UPSTREAM, details["message"], details=details)
         text = " ".join(_content_texts(getattr(result, "content", None))).strip()
         if _RENEW_HINT in text:
             raise ToolAccessError(C_RENEWAL, text or "业务授权缺失/过期, 请续期后重试")
